@@ -19,6 +19,7 @@ import (
 // EchoRequest represents the request for the echo tool
 type EchoRequest struct {
 	Input string `json:"input"`
+	Delay string `json:"delay,omitempty"`
 }
 
 // EchoResponse represents the response from the echo tool
@@ -62,7 +63,11 @@ func authWrapper(next http.Handler) http.Handler {
 	})
 }
 
-func echoHandler(_ context.Context, req *mcp.CallToolRequest, params EchoRequest) (*mcp.CallToolResult, EchoResponse, error) {
+func echoHandler(ctx context.Context, req *mcp.CallToolRequest, params EchoRequest) (*mcp.CallToolResult, EchoResponse, error) {
+	return echoHandlerWithTimer(ctx, req, params, newRealResponseDelayTimer)
+}
+
+func echoHandlerWithTimer(ctx context.Context, req *mcp.CallToolRequest, params EchoRequest, newTimer responseDelayTimerFactory) (*mcp.CallToolResult, EchoResponse, error) {
 	// Extract metadata from request to echo back in response
 	var metadata mcp.Meta
 	if req.Params != nil && len(req.Params.Meta) > 0 {
@@ -70,16 +75,16 @@ func echoHandler(_ context.Context, req *mcp.CallToolRequest, params EchoRequest
 		metadata = req.Params.Meta
 	}
 
+	delay, err := parseResponseDelay(params.Delay)
+	if err != nil {
+		return echoErrorResult(metadata, err.Error()), EchoResponse{}, nil
+	}
+	if err := waitForResponseDelay(ctx, delay, newTimer); err != nil {
+		return nil, EchoResponse{}, err
+	}
+
 	if !validateAlphanumeric(params.Input) {
-		// Echo back metadata even in error cases
-		result := &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: "input must be alphanumeric only"}},
-			IsError: true,
-		}
-		if len(metadata) > 0 {
-			result.Meta = metadata
-		}
-		return result, EchoResponse{}, nil
+		return echoErrorResult(metadata, "input must be alphanumeric only"), EchoResponse{}, nil
 	}
 
 	response := EchoResponse{
@@ -98,6 +103,17 @@ func echoHandler(_ context.Context, req *mcp.CallToolRequest, params EchoRequest
 
 	// No metadata, return nil result (original behavior)
 	return nil, response, nil
+}
+
+func echoErrorResult(metadata mcp.Meta, message string) *mcp.CallToolResult {
+	result := &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: message}},
+		IsError: true,
+	}
+	if len(metadata) > 0 {
+		result.Meta = metadata
+	}
+	return result
 }
 
 // newFaultMiddleware builds the receiving middleware that drives the
@@ -156,6 +172,10 @@ func main() {
 				Type:        "string",
 				Pattern:     "^[a-zA-Z0-9]+$",
 				Description: "Alphanumeric string to echo back",
+			},
+			"delay": {
+				Type:        "string",
+				Description: "Optional response delay using Go duration syntax, from 0s to 5m",
 			},
 		},
 		Required: []string{"input"},

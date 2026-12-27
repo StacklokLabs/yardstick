@@ -112,9 +112,31 @@ A deterministic echo tool for basic testing and validation. This tool also suppo
       "type": "string",
       "description": "Alphanumeric string to echo back",
       "pattern": "^[a-zA-Z0-9]+$"
+    },
+    "delay": {
+      "type": "string",
+      "description": "Optional response delay using Go duration syntax, from 0s to 5m"
     }
   },
   "required": ["input"]
+}
+```
+
+The optional `delay` field makes the server wait before returning the tool response. Use Go duration values such as `250ms` or `2s`. Omit the field or use `0s` for no delay. Negative, malformed, and greater-than-five-minute values return a tool error. The wait observes request cancellation and returns promptly when the caller cancels the request.
+
+**Example Request with a response delay:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "echo",
+    "arguments": {
+      "input": "test123",
+      "delay": "2s"
+    }
+  }
 }
 ```
 
