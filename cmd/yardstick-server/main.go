@@ -19,12 +19,15 @@ import (
 // EchoRequest represents the request for the echo tool
 type EchoRequest struct {
 	Input string `json:"input"`
+	Delay string `json:"delay,omitempty"`
 }
 
 // EchoResponse represents the response from the echo tool
 type EchoResponse struct {
 	Output string `json:"output"`
 }
+
+const httpWriteTimeout = 30 * time.Second
 
 var alphanumericRegex = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
 var transport string
@@ -52,17 +55,43 @@ func checkAuth(r *http.Request) error {
 	return nil
 }
 
-func authWrapper(next http.Handler) http.Handler {
+func setMCPWriteDeadline(w http.ResponseWriter, r *http.Request) error {
+	controller := http.NewResponseController(w)
+	switch r.Method {
+	case http.MethodGet:
+		// An SSE stream can carry responses to many calls over its lifetime.
+		return controller.SetWriteDeadline(time.Time{})
+	case http.MethodPost:
+		// Streamable HTTP returns the tool result on the POST itself.
+		return controller.SetWriteDeadline(time.Now().Add(maxResponseDelay + httpWriteTimeout))
+	}
+	return nil
+}
+
+func wrapMCPHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := checkAuth(r); err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		if err := setMCPWriteDeadline(w, r); err != nil {
+			http.Error(w, "failed to set MCP write deadline", http.StatusInternalServerError)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func echoHandler(_ context.Context, req *mcp.CallToolRequest, params EchoRequest) (*mcp.CallToolResult, EchoResponse, error) {
+func echoHandler(ctx context.Context, req *mcp.CallToolRequest, params EchoRequest) (*mcp.CallToolResult, EchoResponse, error) {
+	return echoHandlerWithTimer(ctx, req, params, newRealResponseDelayTimer)
+}
+
+func echoHandlerWithTimer(
+	ctx context.Context,
+	req *mcp.CallToolRequest,
+	params EchoRequest,
+	newTimer responseDelayTimerFactory,
+) (*mcp.CallToolResult, EchoResponse, error) {
 	// Extract metadata from request to echo back in response
 	var metadata mcp.Meta
 	if req.Params != nil && len(req.Params.Meta) > 0 {
@@ -70,16 +99,15 @@ func echoHandler(_ context.Context, req *mcp.CallToolRequest, params EchoRequest
 		metadata = req.Params.Meta
 	}
 
+	delay, err := parseResponseDelay(params.Delay)
+	if err != nil {
+		return echoErrorResult(metadata, err.Error()), EchoResponse{}, nil
+	}
 	if !validateAlphanumeric(params.Input) {
-		// Echo back metadata even in error cases
-		result := &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: "input must be alphanumeric only"}},
-			IsError: true,
-		}
-		if len(metadata) > 0 {
-			result.Meta = metadata
-		}
-		return result, EchoResponse{}, nil
+		return echoErrorResult(metadata, "input must be alphanumeric only"), EchoResponse{}, nil
+	}
+	if err := waitForResponseDelay(ctx, delay, newTimer); err != nil {
+		return nil, EchoResponse{}, err
 	}
 
 	response := EchoResponse{
@@ -98,6 +126,17 @@ func echoHandler(_ context.Context, req *mcp.CallToolRequest, params EchoRequest
 
 	// No metadata, return nil result (original behavior)
 	return nil, response, nil
+}
+
+func echoErrorResult(metadata mcp.Meta, message string) *mcp.CallToolResult {
+	result := &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: message}},
+		IsError: true,
+	}
+	if len(metadata) > 0 {
+		result.Meta = metadata
+	}
+	return result
 }
 
 // newFaultMiddleware builds the receiving middleware that drives the
@@ -157,6 +196,10 @@ func main() {
 				Pattern:     "^[a-zA-Z0-9]+$",
 				Description: "Alphanumeric string to echo back",
 			},
+			"delay": {
+				Type:        "string",
+				Description: "Optional response delay using Go duration syntax, from 0s to 5m",
+			},
 		},
 		Required: []string{"input"},
 	}
@@ -195,13 +238,13 @@ func main() {
 		}, nil)
 
 		// Mount the SSE handler at /sse - it will handle both GET (SSE stream) and POST (messages) requests
-		http.Handle("/sse", authWrapper(handler))
+		http.Handle("/sse", wrapMCPHandler(handler))
 
 		// Create server with timeouts to address G114 gosec issue
 		srv := &http.Server{
 			Addr:         ":" + strconv.Itoa(port),
 			ReadTimeout:  30 * time.Second,
-			WriteTimeout: 30 * time.Second,
+			WriteTimeout: httpWriteTimeout,
 			IdleTimeout:  60 * time.Second,
 		}
 		log.Fatal(srv.ListenAndServe())
@@ -213,13 +256,13 @@ func main() {
 			return server
 		}, &mcp.StreamableHTTPOptions{Stateless: stateless})
 
-		http.Handle("/mcp", authWrapper(handler))
+		http.Handle("/mcp", wrapMCPHandler(handler))
 
 		// Create server with timeouts to address G114 gosec issue
 		srv := &http.Server{
 			Addr:         ":" + strconv.Itoa(port),
 			ReadTimeout:  30 * time.Second,
-			WriteTimeout: 30 * time.Second,
+			WriteTimeout: httpWriteTimeout,
 			IdleTimeout:  60 * time.Second,
 		}
 		log.Fatal(srv.ListenAndServe())
