@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -180,22 +182,65 @@ func TestEchoHandlerWithTimer_DelaysResponse(t *testing.T) {
 	assert.True(t, timer.stopped)
 }
 
-func TestEchoHandlerWithTimer_InvalidDelayIsToolError(t *testing.T) {
-	called := false
-	newTimer := func(time.Duration) responseDelayTimer {
-		called = true
-		return &fakeResponseDelayTimer{ch: make(chan time.Time)}
+func TestEchoHandlerWithTimer_ValidatesBeforeWaiting(t *testing.T) {
+	for name, params := range map[string]EchoRequest{
+		"invalid delay": {Input: "test123", Delay: "not-a-duration"},
+		"invalid input": {Input: "test!", Delay: "5m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			newTimer := func(time.Duration) responseDelayTimer {
+				t.Fatal("invalid requests must not create a delay timer")
+				return nil
+			}
+			result, response, err := echoHandlerWithTimer(t.Context(), &mcp.CallToolRequest{}, params, newTimer)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.True(t, result.IsError)
+			assert.Empty(t, response.Output)
+		})
 	}
+}
 
-	result, response, err := echoHandlerWithTimer(
-		context.Background(),
-		&mcp.CallToolRequest{},
-		EchoRequest{Input: "test123", Delay: "not-a-duration"},
-		newTimer,
-	)
+func TestEchoDelayExceedsHTTPWriteTimeout(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	for _, name := range []string{"sse", "streamable-http"} {
+		t.Run(name, func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1"}, nil)
+			mcp.AddTool(server, &mcp.Tool{Name: "echo"}, echoHandler)
+			getServer := func(*http.Request) *mcp.Server { return server }
 
-	assert.NoError(t, err)
-	assert.False(t, called)
-	assert.True(t, result.IsError)
-	assert.Empty(t, response.Output)
+			startServer := func(handler http.Handler) string {
+				srv := httptest.NewUnstartedServer(wrapMCPHandler(handler))
+				srv.Config.WriteTimeout = 100 * time.Millisecond
+				srv.Start()
+				t.Cleanup(srv.Close)
+				return srv.URL
+			}
+
+			var transport mcp.Transport
+			if name == "sse" {
+				url := startServer(mcp.NewSSEHandler(getServer, nil))
+				transport = &mcp.SSEClientTransport{Endpoint: url}
+			} else {
+				url := startServer(mcp.NewStreamableHTTPHandler(getServer, nil))
+				transport = &mcp.StreamableClientTransport{Endpoint: url, MaxRetries: -1}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+			session, err := client.Connect(ctx, transport, nil)
+			require.NoError(t, err)
+			defer session.Close()
+
+			start := time.Now()
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "echo",
+				Arguments: EchoRequest{Input: "abc", Delay: delay.String()},
+			})
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, time.Since(start), delay)
+			assert.False(t, result.IsError)
+			assert.Equal(t, map[string]any{"output": "abc"}, result.StructuredContent)
+		})
+	}
 }

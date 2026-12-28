@@ -122,7 +122,13 @@ A deterministic echo tool for basic testing and validation. This tool also suppo
 }
 ```
 
-The optional `delay` field makes the server wait before returning the tool response. Use Go duration values such as `250ms` or `2s`. Omit the field or use `0s` for no delay. Negative, malformed, and greater-than-five-minute values return a tool error. The wait observes request cancellation and returns promptly when the caller cancels the request.
+The optional `delay` field makes the server wait after validating the input and before returning the echo response.
+All three transports (`stdio`, `sse`, and `streamable-http`) support delays from `0s` through **`5m`**, inclusive.
+Use Go durations such as `250ms` or `2s`. Omit the field or use `0s` for no delay.
+Negative, malformed, or longer delays return a tool error. Cancelling the request stops the wait.
+
+Set client and proxy timeouts longer than the requested delay. For example, `yardstick-client` defaults to a
+30-second timeout. Use `--timeout 6m` to allow a full `5m` delay plus time to connect and receive the response.
 
 **Example Request with a response delay:**
 ```json
